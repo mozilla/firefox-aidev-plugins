@@ -1,6 +1,6 @@
 ---
 name: sccache-update
-description: Bump the sccache version used by Firefox CI and measure its build-time impact on try. Use when asked to update, upgrade or bump sccache, or to compare build times/cache hit rates between two sccache versions.
+description: Bump the sccache version used by Firefox CI and measure its build-time impact on try. Use when asked to update, upgrade or bump sccache, to compare build times/cache hit rates between two sccache versions, or to investigate sccache cache misses, such as Rust cache keys that differ between CI regions or between builds of the same revision.
 ---
 
 # Updating sccache
@@ -75,6 +75,11 @@ writing the index.
 Check the selection first with `--no-push`. Each output file ends with a
 Treeherder URL carrying a `landoCommitID`.
 
+Push every revision being compared within the same few minutes, and push again
+any revision you reuse from an earlier comparison. Pushes made hours apart get
+different workers, network conditions and cache states, and the differences
+look like results.
+
 To measure another change on top, such as building sccache with PGO, push a
 third revision with the same selection. Push only the commits being measured:
 pushes contain every commit in the stack, and the decision task drops all tasks
@@ -147,7 +152,20 @@ covers the whole task, including checkout and packaging.
   same version (NEW and PGO, say), because they run at the same time. With
   only one or two full-cache runs left, push again once the cache is full,
   rather than drawing conclusions.
-- Worker noise on try is usually ±5% on build time. Only report a difference
+- Task duration is dominated by things unrelated to sccache. Before comparing,
+  check each task for:
+  - the VCS checkout: a worker without a local copy of the repository logs
+    `applying clone bundle` and spends about 2 minutes on a full clone,
+    against 15s otherwise;
+  - a `gkrust` cache miss (`[gkrust]: Cache miss` in `sccache.log`), which
+    adds about 10 minutes;
+  - `package-tests`, an automation sub-step of `mach build` (log lines
+    prefixed `package-tests> `), which takes 30 to 85s depending on how long
+    `download_wpt_manifest` takes to load and update the WPT manifest.
+- Compare the compilation part of the `build` step instead: from
+  `mach --log-no-times build` to the first automation sub-step (the first line
+  prefixed `<step>> `, such as `package-tests> ` or `upload> `), and only on
+  tasks with a `gkrust` hit. Its noise is about ±4%. Only report a difference
   larger than that, and only if all runs agree on its direction.
 - Look at the "misses by compiler" column, not just the hit rate. A hit rate
   in the high 90s can hide one compiler missing heavily: sccache 0.19.0
@@ -184,6 +202,12 @@ covers the whole task, including checkout and packaging.
   cache is not reliable. Confirm it with a second BASE and NEW push on a full
   cache before reporting it as a regression.
 - Post a table in the bug: platform, BASE median, NEW median, delta, hit rates.
+- Don't expect gains from making sccache itself faster. Building the
+  `linux64-sccache` toolchain with PGO, trained on local and GCS workloads with
+  clang, clang-cl and rustc, was measured in November 2026: no difference on
+  build time nor on `generate_hash_key` time. Per compilation, the time goes
+  to the preprocessor (`clang -E`, 110-250ms per C++ file), to reading and
+  hashing Rust dependencies, and to the round trip to the bucket.
 
 ## 6. Test a patched sccache
 
@@ -213,3 +237,71 @@ mozilla/sccache:
 4. An unchanged version string does not guarantee that the patched build
    shares NEW's cache keys. Check hashes and misses, warm any new keys, and
    compare it with NEW only once both builds run on a full cache.
+
+## 7. Cache keys that differ between regions
+
+Each GCP region has its own bucket, `sccache-l<level>-<region>`; the region is
+in the `"region"` field at the top of the task log. When a crate's key differs
+between regions, every crate depending on it differs too, up to `gkrust`, and
+each region has to fill its own copy: a `gkrust` miss costs about 10 minutes.
+
+1. Compare the `gkrust` key across the tasks of one push and platform:
+   `grep -m1 '\[gkrust\]: Hash key' sccache.log`. The same key within a region
+   and a different one between regions means a divergence.
+2. Find where it starts with one `sccache.log` from each region:
+
+   ```sh
+   python3 -I <skill-dir>/scripts/rust_key_roots.py east/sccache.log central/sccache.log
+   ```
+
+   It prints the root crates: their key differs although all their `--extern`
+   dependencies have the same key. Either a dependency's content differs under
+   an identical key, or an input sccache hashes without logging it differs,
+   such as a `CARGO_*` variable.
+3. To tell which, download the entries of the root and of its dependencies from
+   both buckets, with a `[try only]` commit running only
+   `toolchain-linux64-sccache`. Give that task the scope
+   `assume:project:taskcluster:gecko:level-{level}-sccache-buckets` and
+   `worker: taskcluster-proxy: true`, and fetch:
+   - a token from
+     `http://taskcluster/auth/v1/gcp/credentials/sccache-3/<bucket>@sccache-3.iam.gserviceaccount.com`
+     (`northamerica` shortened to `na` in the account name, see
+     `build/mozconfig.cache`);
+   - each object from
+     `https://storage.googleapis.com/storage/v1/b/<bucket>/o/<a%2Fb%2Fc%2Fkey>?alt=media`,
+     where `a`, `b` and `c` are the first three characters of the key.
+
+   Publish the objects as the task's artifact. An entry is a zip whose members
+   are each zstd-compressed: compare the decompressed members, since the zips
+   themselves differ by their metadata.
+4. Reproduce locally with the rustc version CI uses
+   (`rustup toolchain install <version>`). Build inside the Firefox workspace,
+   which carries the `[patch.crates-io]` overrides:
+   - write a cargo config from `.cargo/config.toml.in`, with an absolute path
+     for the vendored `directory` and without the `@REPLACE_NAME@` section;
+   - `cargo +<version> build -p <workspace member> --release --offline
+     --config <that file> --target-dir /tmp/<dir>`, where the member enables
+     the same features as in CI (`cargo tree -e features -i <crate>`);
+   - clean the crate (`cargo clean -p <crate>`) between builds and compare the
+     `.rlib` and `.rmeta` hashes. Restore `Cargo.lock` afterwards: a
+     `--config 'patch...'` test rewrites it.
+
+   If the outputs differ, compare `RUSTC_BOOTSTRAP=1 cargo rustc -p <crate>
+   -- -Zunpretty=expanded` across two runs. A textual difference points at the
+   order of a macro's output. Identical text with `.rmeta` files differing only
+   in the 16 bytes after the target triple (the crate's SVH) points at
+   `#[cfg(...)]` attributes emitted in a varying order: rustc strips them during
+   expansion but hashes them into the SVH (rust-lang/rust#89904).
+5. The usual cause is a proc-macro iterating a `HashMap` or `HashSet`. Known
+   cases: `multiversion-macros` 0.8, used by `encoding_rs` with its `std`
+   feature (fixed in 0.9 by calebzulawski/multiversion#50), and
+   `uniffi_internal_macros` 0.32, used by `uniffi_bindgen` (fixed in 0.33).
+6. Update the crate, or patch it in tree the way bug 2069639 patched `cc`:
+   edit `third_party/rust/<crate>`, add a `[patch.crates-io]` entry with a path
+   in the root `Cargo.toml`, drop the crate's `source` and `checksum` lines from
+   `Cargo.lock`, add a `[policy.<crate>]` with `audit-as-crates-io = true` to
+   `supply-chain/config.toml`, and run `./mach cargo vet check`.
+
+The `diffoscope` reproducibility tasks on mozilla-central don't catch this:
+they compare the final artifacts, which the SVH never reaches, and host tools
+such as `uniffi_bindgen` don't ship.
