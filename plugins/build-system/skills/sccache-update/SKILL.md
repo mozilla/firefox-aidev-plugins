@@ -245,6 +245,25 @@ in the `"region"` field at the top of the task log. When a crate's key differs
 between regions, every crate depending on it differs too, up to `gkrust`, and
 each region has to fill its own copy: a `gkrust` miss costs about 10 minutes.
 
+The usual cause is a crate whose compilation is not deterministic: the same
+inputs, and so the same key, give different outputs, and each bucket keeps the
+first variant stored. Bug 2098857 added a check for this: the reproduced and
+shippable builds publish `target.rust-artifacts.txt`, the sha256 of every
+rlib, rmeta file and proc-macro library, and the
+`diff-reproducible-<platform>-rust-artifacts` tasks diff them on
+mozilla-central. Neither build uses sccache, so a difference names the crate.
+Look at those tasks first, or run one on try (it brings in the PGO chain, so
+expect a few hours):
+
+```sh
+./mach try fuzzy -q "'diff-reproducible-linux64-rust-artifacts"
+```
+
+When a root crate differs, all the crates depending on it differ too: the
+earliest one in the dependency order is the cause. Use the steps below when
+the check is green but keys still differ, such as an input that sccache doesn't
+hash, or to confirm what a bucket holds.
+
 1. Compare the `gkrust` key across the tasks of one push and platform:
    `grep -m1 '\[gkrust\]: Hash key' sccache.log`. The same key within a region
    and a different one between regions means a divergence.
@@ -293,15 +312,22 @@ each region has to fill its own copy: a `gkrust` miss costs about 10 minutes.
    `#[cfg(...)]` attributes emitted in a varying order: rustc strips them during
    expansion but hashes them into the SVH (rust-lang/rust#89904).
 5. The usual cause is a proc-macro iterating a `HashMap` or `HashSet`. Known
-   cases: `multiversion-macros` 0.8, used by `encoding_rs` with its `std`
-   feature (fixed in 0.9 by calebzulawski/multiversion#50), and
-   `uniffi_internal_macros` 0.32, used by `uniffi_bindgen` (fixed in 0.33).
+   cases, both patched in tree in bug 2098857:
+   - `multiversion-macros` 0.8, used by `encoding_rs` with its `std` feature,
+     made about 80 crates differ, up to `gkrust` (fixed upstream in 0.9 by
+     calebzulawski/multiversion#50, which depends on syn 3);
+   - `uniffi_internal_macros` 0.32, used by `uniffi_bindgen` on the host,
+     made `uniffi_bindgen`, `uniffi` and `uniffi_build` differ (fixed upstream
+     in 0.33).
+
+   When upgrading either crate past those versions, drop its patch.
 6. Update the crate, or patch it in tree the way bug 2069639 patched `cc`:
    edit `third_party/rust/<crate>`, add a `[patch.crates-io]` entry with a path
    in the root `Cargo.toml`, drop the crate's `source` and `checksum` lines from
    `Cargo.lock`, add a `[policy.<crate>]` with `audit-as-crates-io = true` to
-   `supply-chain/config.toml`, and run `./mach cargo vet check`.
+   `supply-chain/config.toml`, and run `./mach cargo vet check`. Then run the
+   `rust-artifacts` diff on try to confirm it is green.
 
-The `diffoscope` reproducibility tasks on mozilla-central don't catch this:
-they compare the final artifacts, which the SVH never reaches, and host tools
-such as `uniffi_bindgen` don't ship.
+The other `diffoscope` reproducibility tasks don't catch this: they compare the
+final artifacts, which the SVH never reaches, and host tools such as
+`uniffi_bindgen` don't ship.
