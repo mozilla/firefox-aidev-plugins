@@ -3,6 +3,10 @@ name: sccache-update
 description: Bump the sccache version used by Firefox CI and measure its build-time impact on try. Use when asked to update, upgrade or bump sccache, to compare build times/cache hit rates between two sccache versions, or to investigate sccache cache misses, such as Rust cache keys that differ between CI regions or between builds of the same revision.
 ---
 
+Long term: We can evaluate the impact of a sccache change looking at this 
+dashboard:
+https://sql.telemetry.mozilla.org/dashboard/sccache-cache-hit-rate
+
 # Updating sccache
 
 We maintain sccache. We can modify and update this project if needed.
