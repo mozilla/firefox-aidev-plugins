@@ -17,7 +17,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 API = "https://firefox-ci-tc.services.mozilla.com/api"
 ARTIFACT = "public/profile_run-task-resource-usage.json"
-TASK_ID = re.compile(r"^[A-Za-z0-9_-]{22}$")
+# Stricter than 22 characters, which macosx64-aarch64-debug has too.
+TASK_ID = re.compile(
+    r"^[A-Za-z0-9_-]{8}[Q-T][A-Za-z0-9_-][CGKOSWaeimquy26-][A-Za-z0-9_-]{10}[AQgw]$"
+)
 SAMPLES = {"CPU Use", "Memory", "IO", "NetIO", "Sampling Interval"}
 PHASES = [
     "vcs-checkout (gecko)",
@@ -91,8 +94,8 @@ def print_timeline(label, markers, min_duration):
     if not starts:
         print(f"\n## {label}: no packaging phase")
         return
-    origin = min(starts)
-    end = max(phases[p][2] for p in [*POST_BUILD, "upload"] if p in phases)
+    origin = phases["compile"][2] if "compile" in phases else min(starts)
+    end = max(phases[p][2] for p in [*POST_BUILD, "upload", "check"] if p in phases)
     print(f"\n## {label}: steps after the build (seconds from its end)\n")
     print("| start | end | duration | CPU | iowait | step |")
     print("|--:|--:|--:|--:|--:|---|")
